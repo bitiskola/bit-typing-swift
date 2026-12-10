@@ -44,10 +44,15 @@ if [[ ! -f "$FIX_DIR/vfs.yaml" ]]; then
 EOF
 fi
 
-export SWIFTPM_CUSTOM_LIBS_DIR="$FIX_DIR"
+# Only apply the workaround when the CommandLineTools manifest API was
+# found and copied: with full Xcode selected the copy is empty, and pointing
+# SwiftPM at it breaks manifest compilation ("no such module").
 EXTRA_SWIFTC_FLAGS=()
-if [[ -f "$FIX_DIR/vfs.yaml" ]]; then
-    EXTRA_SWIFTC_FLAGS=("-Xswiftc" "-vfsoverlay" "-Xswiftc" "$FIX_DIR/vfs.yaml")
+if [[ -n "$(ls -A "$FIX_DIR/ManifestAPI" 2>/dev/null)" ]]; then
+    export SWIFTPM_CUSTOM_LIBS_DIR="$FIX_DIR"
+    if [[ -f "$FIX_DIR/vfs.yaml" ]]; then
+        EXTRA_SWIFTC_FLAGS=("-Xswiftc" "-vfsoverlay" "-Xswiftc" "$FIX_DIR/vfs.yaml")
+    fi
 fi
 
 CONFIG=release
