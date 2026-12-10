@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 // MARK: - Showing Lesson Text
@@ -9,12 +10,12 @@ import SwiftUI
 /// character switch the strip glides there (~0.12s cubic ease-out) and the
 /// active cell pops (1.18x → 1.0 over ~0.14s).
 ///
-/// Performance: the glyphs are rasterized once per keystroke into a single
-/// `Canvas`, and the glide is only an animated offset on that finished
-/// layer, so each animation frame is a GPU transform — no text layout or
-/// redraw happens while the strip moves. The pop likewise only animates a
-/// scale effect on the small active cell. The whole row moves rigidly, so
-/// glyphs can never overlap mid-animation.
+/// The strip is a Core Animation layer tree: glyphs are rasterized once per
+/// keystroke, and the glide and pop are `CABasicAnimation`s, so they run in
+/// the render server at the display's refresh rate with no per-frame work
+/// on the main thread. Each keystroke restarts the glide from the strip's
+/// on-screen position (like Rust's `begin_text_anim`), and the row moves
+/// rigidly, so glyphs never overlap mid-animation.
 struct LessonTextView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -23,114 +24,52 @@ struct LessonTextView: View {
     var activeIndex: Int
 
     var body: some View {
-        let chars = Array(text)
-        let count = chars.count
-        let active = min(max(activeIndex, 0), count)
-        let hasActive = active < count
-        let cell = Self.cellWidth
-        let activeWidth = hasActive ? cell + Self.activePadding * 2 : 0
-        // Strip coordinates are lesson-absolute: char i starts at i * cell,
-        // everything after the active cell is pushed right by its padding.
-        let anchor = CGFloat(active) * cell + activeWidth / 2
-        let noMotion = reduceMotion
-
-        return GeometryReader { proxy in
-            let size = proxy.size
-            // Draw only what can be on screen during a glide: the viewport
-            // around the cursor plus a margin for a strip still catching up.
-            let margin = Int(ceil(size.width / 2 / cell)) + 24
-            let low = max(0, active - margin)
-            let high = min(count, active + margin + 1)
-            let stripX = CGFloat(low) * cell
-            let stripWidth = CGFloat(high - low) * cell + (hasActive && high > active ? activeWidth - cell : 0)
-
-            ZStack(alignment: .topLeading) {
-                Canvas { context, canvasSize in
-                    let midY = canvasSize.height / 2
-                    for i in low..<high where i != active {
-                        let left = CGFloat(i) * cell + (i > active ? activeWidth - cell : 0) - stripX
-                        context.draw(
-                            glyph(chars[i], color: color(for: i)),
-                            at: CGPoint(x: left + cell / 2, y: midY),
-                            anchor: .center
-                        )
-                    }
-                }
-                .frame(width: max(stripWidth, 1), height: size.height)
-                .offset(x: stripX)
-
-                if hasActive {
-                    ActiveCell(glyph: glyph(chars[active], color: Theme.pending(scheme)), width: activeWidth)
-                        .keyframeAnimator(initialValue: CGFloat(1), trigger: activeIndex) { content, scale in
-                            content.scaleEffect(noMotion ? 1 : scale)
-                        } keyframes: { _ in
-                            KeyframeTrack(\.self) {
-                                MoveKeyframe(1.18)
-                                // Quadratic ease-out, the Rust pop curve.
-                                CubicKeyframe(1, duration: Self.popDuration, startVelocity: -0.18 * 2 / Self.popDuration, endVelocity: 0)
-                            }
-                        }
-                        .position(x: anchor, y: size.height / 2)
-                }
-            }
-            .frame(width: size.width, height: size.height, alignment: .topLeading)
-            // Only the shift is animated; content changes inside the strip
-            // (active cell, window slide) apply instantly, as in Rust.
-            .animation(reduceMotion ? nil : Self.glide) { content in
-                content.offset(x: size.width / 2 - anchor)
-            }
-        }
-        .clipped()
+        LessonStrip(
+            text: text,
+            states: states,
+            activeIndex: activeIndex,
+            palette: LessonPalette(scheme),
+            reduceMotion: reduceMotion
+        )
         // VoiceOver reads the lesson as one adjustable value instead of
         // reconstructing meaning from individual glyphs.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("Lesson text"))
-        .accessibilityValue(Text(accessibilityProgress(count: count)))
+        .accessibilityValue(Text(accessibilityProgress))
     }
-
-    // MARK: - Metrics
-
-    static let fontSize: CGFloat = 44
-    static let activePadding: CGFloat = 7
-    static let popDuration: Double = 0.14
-
-    /// Cubic ease-out over 0.12s, the curve the Rust port uses.
-    private static let glide = Animation.timingCurve(0.33, 1, 0.68, 1, duration: 0.12)
-
-    private static let nsFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
-
-    /// Advance of one glyph in the lesson font (monospaced, so every
-    /// character shares it).
-    static let cellWidth: CGFloat = ceil(("M" as NSString).size(withAttributes: [.font: nsFont]).width)
 
     // MARK: - Private
 
-    private func glyph(_ char: Character, color: Color) -> Text {
-        let displayed: String
-        switch char {
-        case "\n": displayed = " "
-        case "\t": displayed = "⇥"
-        default: displayed = String(char)
-        }
-        return Text(displayed)
-            .font(.system(size: Self.fontSize, weight: .medium, design: .monospaced))
-            .foregroundColor(color)
-    }
-
-    private func color(for index: Int) -> Color {
-        if index > activeIndex { return Theme.pending(scheme) }
-        switch states[index] {
-        case .correct: return Theme.ink(scheme)
-        case .timeout: return Theme.muted(scheme)
-        case .error: return Theme.error(scheme)
-        case .errorTimeout: return Theme.errorTimeout(scheme)
-        case nil: return index < activeIndex ? Theme.ink(scheme) : Theme.pending(scheme)
-        }
-    }
-
-    private func accessibilityProgress(count: Int) -> String {
+    private var accessibilityProgress: String {
+        let count = text.count
         guard count > 0 else { return "empty" }
         return "\(min(activeIndex + 1, count)) of \(count)"
+    }
+}
+
+// MARK: - Metrics
+
+/// Lesson strip metrics, shared with the layers' (nonisolated) drawing.
+enum LessonMetrics {
+    static let fontSize: CGFloat = 44
+    static let activePadding: CGFloat = 7
+    static let glideDuration: CFTimeInterval = 0.12
+    static let popDuration: CFTimeInterval = 0.14
+
+    nonisolated(unsafe) static let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
+
+    /// Advance of one glyph in the lesson font (monospaced, so every
+    /// character shares it).
+    static let cellWidth: CGFloat = ceil(("M" as NSString).size(withAttributes: [.font: font]).width)
+
+    static let lineHeight: CGFloat = ceil(font.ascender - font.descender + font.leading)
+
+    static func displayed(_ char: Character) -> String {
+        switch char {
+        case "\n": return " "
+        case "\t": return "⇥"
+        default: return String(char)
+        }
     }
 }
 
@@ -147,26 +86,280 @@ extension LessonTextView: Equatable {
     }
 }
 
+// MARK: - Palette
+
+/// Theme colors resolved for the current scheme, as AppKit colors.
+struct LessonPalette: Equatable {
+    var ink: NSColor
+    var muted: NSColor
+    var error: NSColor
+    var errorTimeout: NSColor
+    var pending: NSColor
+    var panel2: NSColor
+    var brand: NSColor
+
+    init(_ scheme: ColorScheme) {
+        ink = NSColor(Theme.ink(scheme))
+        muted = NSColor(Theme.muted(scheme))
+        error = NSColor(Theme.error(scheme))
+        errorTimeout = NSColor(Theme.errorTimeout(scheme))
+        pending = NSColor(Theme.pending(scheme))
+        panel2 = NSColor(Theme.panel2(scheme))
+        brand = NSColor(Theme.brand(scheme))
+    }
+
+    func color(for state: CharState?, index: Int, active: Int) -> NSColor {
+        if index > active { return pending }
+        switch state {
+        case .correct: return ink
+        case .timeout: return muted
+        case .error: return error
+        case .errorTimeout: return errorTimeout
+        case nil: return index < active ? ink : pending
+        }
+    }
+}
+
 // MARK: - Private
 
-/// Highlighted current character: panel fill, brand outline.
-private struct ActiveCell: View {
-    @Environment(\.colorScheme) private var scheme
-    var glyph: Text
-    var width: CGFloat
+private struct LessonStrip: NSViewRepresentable {
+    var text: String
+    var states: [Int: CharState]
+    var activeIndex: Int
+    var palette: LessonPalette
+    var reduceMotion: Bool
 
-    var body: some View {
-        glyph
-            .fixedSize()
-            .frame(width: width)
-            .padding(.vertical, 4)
-            .background {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Theme.panel2(scheme))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Theme.brand(scheme), lineWidth: 1.5)
-                    )
-            }
+    func makeNSView(context: Context) -> LessonStripView {
+        LessonStripView()
     }
+
+    func updateNSView(_ view: LessonStripView, context: Context) {
+        view.update(text: text, states: states, activeIndex: activeIndex, palette: palette, reduceMotion: reduceMotion)
+    }
+}
+
+/// Layer-hosting view: `strip` is the moving row; it holds the glyph run
+/// and the highlighted active cell in lesson-absolute coordinates.
+private final class LessonStripView: NSView {
+    private let strip = StaticLayer()
+    private let glyphs = GlyphRunLayer()
+    private let activeCell = ActiveCellLayer()
+
+    private var text: String?
+    private var chars: [Character] = []
+    private var states: [Int: CharState] = [:]
+    private var activeIndex = 0
+    private var palette = LessonPalette(.light)
+    private var reduceMotion = false
+
+    init() {
+        super.init(frame: .zero)
+        let root = CALayer()
+        root.masksToBounds = true
+        layer = root
+        wantsLayer = true
+        strip.anchorPoint = .zero
+        glyphs.anchorPoint = .zero
+        root.addSublayer(strip)
+        strip.addSublayer(glyphs)
+        strip.addSublayer(activeCell)
+        activeCell.cornerRadius = 10
+        activeCell.borderWidth = 1.5
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(text: String, states: [Int: CharState], activeIndex: Int, palette: LessonPalette, reduceMotion: Bool) {
+        var animate = false
+        if text != self.text {
+            self.text = text
+            chars = Array(text) // new lesson: jump, don't glide
+        } else if activeIndex != self.activeIndex {
+            animate = !reduceMotion
+        }
+        self.states = states
+        self.activeIndex = activeIndex
+        self.palette = palette
+        self.reduceMotion = reduceMotion
+        relayout(animate: animate)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        relayout(animate: false)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = window?.backingScaleFactor ?? 2
+        glyphs.contentsScale = scale
+        activeCell.contentsScale = scale
+        glyphs.setNeedsDisplay()
+        activeCell.setNeedsDisplay()
+    }
+
+    // MARK: - Layout
+
+    private func relayout(animate: Bool) {
+        let count = chars.count
+        let size = bounds.size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard count > 0, size.width > 0 else {
+            strip.isHidden = true
+            return
+        }
+        strip.isHidden = false
+
+        let cell = LessonMetrics.cellWidth
+        let active = min(max(activeIndex, 0), count)
+        let hasActive = active < count
+        let activeWidth = hasActive ? cell + LessonMetrics.activePadding * 2 : 0
+        // Lesson-absolute layout: char i starts at i * cell, everything
+        // after the active cell is pushed right by its padding.
+        let anchor = CGFloat(active) * cell + activeWidth / 2
+        let rowHeight = LessonMetrics.lineHeight + 8
+        let rowY = (size.height - rowHeight) / 2
+
+        // Rasterize only what can be on screen during a glide: the viewport
+        // around the cursor plus a margin for a strip still catching up.
+        let margin = Int(ceil(size.width / 2 / cell)) + 12
+        let low = max(0, active - margin)
+        let high = min(count, active + margin + 1)
+        let extra = hasActive && high > active ? activeWidth - cell : 0
+        glyphs.frame = CGRect(
+            x: CGFloat(low) * cell, y: rowY,
+            width: max(CGFloat(high - low) * cell + extra, 1), height: rowHeight
+        )
+        glyphs.run = GlyphRun(
+            chars: Array(chars[low..<high]),
+            colors: (low..<high).map { palette.color(for: states[$0], index: $0, active: active) },
+            low: low,
+            active: active,
+            activeWidth: activeWidth
+        )
+        glyphs.setNeedsDisplay()
+
+        activeCell.isHidden = !hasActive
+        if hasActive {
+            activeCell.bounds = CGRect(x: 0, y: 0, width: activeWidth, height: rowHeight)
+            activeCell.position = CGPoint(x: anchor, y: rowY + rowHeight / 2)
+            activeCell.backgroundColor = palette.panel2.cgColor
+            activeCell.borderColor = palette.brand.cgColor
+            activeCell.glyph = LessonMetrics.displayed(chars[active])
+            activeCell.glyphColor = palette.pending
+            activeCell.setNeedsDisplay()
+        }
+
+        // Glide: retarget from wherever the strip is on screen right now.
+        let targetX = size.width / 2 - anchor
+        let fromX = strip.presentation()?.position.x ?? strip.position.x
+        strip.removeAnimation(forKey: "glide")
+        strip.position = CGPoint(x: targetX, y: 0)
+        guard animate else { return }
+        let glide = CABasicAnimation(keyPath: "position.x")
+        glide.fromValue = fromX
+        glide.toValue = targetX
+        glide.duration = LessonMetrics.glideDuration
+        // Cubic ease-out, the Rust glide curve.
+        glide.timingFunction = CAMediaTimingFunction(controlPoints: 0.33, 1, 0.68, 1)
+        strip.add(glide, forKey: "glide")
+
+        if hasActive {
+            let pop = CABasicAnimation(keyPath: "transform.scale")
+            pop.fromValue = 1.18
+            pop.toValue = 1.0
+            pop.duration = LessonMetrics.popDuration
+            // Quadratic ease-out, the Rust pop curve.
+            pop.timingFunction = CAMediaTimingFunction(controlPoints: 0.5, 1, 0.89, 1)
+            activeCell.add(pop, forKey: "pop")
+        }
+    }
+}
+
+/// Layer without implicit animations. Without this, every redraw would
+/// cross-fade old and new contents for 0.25s (the default `contents`
+/// action), ghosting the glyphs; only the explicit glide/pop animate.
+private class StaticLayer: CALayer {
+    override func action(forKey event: String) -> (any CAAction)? { nil }
+}
+
+/// The non-active glyphs of the rasterized window, starting at `low`.
+private struct GlyphRun {
+    var chars: [Character] = []
+    var colors: [NSColor] = []
+    var low = 0
+    var active = 0
+    var activeWidth: CGFloat = 0
+}
+
+private final class GlyphRunLayer: StaticLayer {
+    var run = GlyphRun()
+
+    override init() {
+        super.init()
+        needsDisplayOnBoundsChange = true
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        if let other = layer as? GlyphRunLayer { run = other.run }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(in ctx: CGContext) {
+        let cell = LessonMetrics.cellWidth
+        let midY = bounds.midY
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        for (offset, char) in run.chars.enumerated() {
+            let i = run.low + offset
+            guard i != run.active else { continue }
+            let left = CGFloat(offset) * cell + (i > run.active ? run.activeWidth - cell : 0)
+            drawCentered(LessonMetrics.displayed(char), color: run.colors[offset], at: CGPoint(x: left + cell / 2, y: midY))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+private final class ActiveCellLayer: StaticLayer {
+    var glyph = ""
+    var glyphColor = NSColor.gray
+
+    override init() {
+        super.init()
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        if let other = layer as? ActiveCellLayer {
+            glyph = other.glyph
+            glyphColor = other.glyphColor
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(in ctx: CGContext) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        drawCentered(glyph, color: glyphColor, at: CGPoint(x: bounds.midX, y: bounds.midY))
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// Draws one glyph centered on `point` in the current graphics context.
+private func drawCentered(_ string: String, color: NSColor, at point: CGPoint) {
+    let attributed = NSAttributedString(string: string, attributes: [
+        .font: LessonMetrics.font,
+        .foregroundColor: color,
+    ])
+    let size = attributed.size()
+    attributed.draw(at: CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2))
 }
