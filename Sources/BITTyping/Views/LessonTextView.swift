@@ -9,12 +9,12 @@ import SwiftUI
 /// character switch the strip glides there (~0.12s cubic ease-out) and the
 /// active cell pops (1.18x → 1.0 over ~0.14s).
 ///
-/// Like the Rust version, the whole row moves as one rigid strip: a single
-/// shift value is eased per frame and every glyph is drawn from it in a
-/// `Canvas`. Earlier this was an `HStack` of per-character views under an
-/// implicit animation, where each cell's frame was animated separately and
-/// interrupted animations stacked up, so glyphs overlapped and lagged until
-/// they settled.
+/// Performance: the glyphs are rasterized once per keystroke into a single
+/// `Canvas`, and the glide is only an animated offset on that finished
+/// layer, so each animation frame is a GPU transform — no text layout or
+/// redraw happens while the strip moves. The pop likewise only animates a
+/// scale effect on the small active cell. The whole row moves rigidly, so
+/// glyphs can never overlap mid-animation.
 struct LessonTextView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -22,36 +22,80 @@ struct LessonTextView: View {
     var states: [Int: CharState]
     var activeIndex: Int
 
-    @State private var glide = GlideModel()
-    @State private var animating = false
-
     var body: some View {
-        TimelineView(.animation(paused: !animating || reduceMotion)) { timeline in
-            Canvas { context, size in
-                draw(in: &context, size: size, now: timeline.date)
+        let chars = Array(text)
+        let count = chars.count
+        let active = min(max(activeIndex, 0), count)
+        let hasActive = active < count
+        let cell = Self.cellWidth
+        let activeWidth = hasActive ? cell + Self.activePadding * 2 : 0
+        // Strip coordinates are lesson-absolute: char i starts at i * cell,
+        // everything after the active cell is pushed right by its padding.
+        let anchor = CGFloat(active) * cell + activeWidth / 2
+        let noMotion = reduceMotion
+
+        return GeometryReader { proxy in
+            let size = proxy.size
+            // Draw only what can be on screen during a glide: the viewport
+            // around the cursor plus a margin for a strip still catching up.
+            let margin = Int(ceil(size.width / 2 / cell)) + 24
+            let low = max(0, active - margin)
+            let high = min(count, active + margin + 1)
+            let stripX = CGFloat(low) * cell
+            let stripWidth = CGFloat(high - low) * cell + (hasActive && high > active ? activeWidth - cell : 0)
+
+            ZStack(alignment: .topLeading) {
+                Canvas { context, canvasSize in
+                    let midY = canvasSize.height / 2
+                    for i in low..<high where i != active {
+                        let left = CGFloat(i) * cell + (i > active ? activeWidth - cell : 0) - stripX
+                        context.draw(
+                            glyph(chars[i], color: color(for: i)),
+                            at: CGPoint(x: left + cell / 2, y: midY),
+                            anchor: .center
+                        )
+                    }
+                }
+                .frame(width: max(stripWidth, 1), height: size.height)
+                .offset(x: stripX)
+
+                if hasActive {
+                    ActiveCell(glyph: glyph(chars[active], color: Theme.pending(scheme)), width: activeWidth)
+                        .keyframeAnimator(initialValue: CGFloat(1), trigger: activeIndex) { content, scale in
+                            content.scaleEffect(noMotion ? 1 : scale)
+                        } keyframes: { _ in
+                            KeyframeTrack(\.self) {
+                                MoveKeyframe(1.18)
+                                // Quadratic ease-out, the Rust pop curve.
+                                CubicKeyframe(1, duration: Self.popDuration, startVelocity: -0.18 * 2 / Self.popDuration, endVelocity: 0)
+                            }
+                        }
+                        .position(x: anchor, y: size.height / 2)
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            // Only the shift is animated; content changes inside the strip
+            // (active cell, window slide) apply instantly, as in Rust.
+            .animation(reduceMotion ? nil : Self.glide) { content in
+                content.offset(x: size.width / 2 - anchor)
             }
         }
         .clipped()
-        .task(id: activeIndex) {
-            // Run frames only while a glide/pop is in flight; idle strips
-            // cost nothing. A newer keystroke cancels and restarts this.
-            animating = true
-            try? await Task.sleep(for: .seconds(Self.popDuration + 0.03))
-            if !Task.isCancelled { animating = false }
-        }
         // VoiceOver reads the lesson as one adjustable value instead of
         // reconstructing meaning from individual glyphs.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("Lesson text"))
-        .accessibilityValue(Text(accessibilityProgress(count: text.count)))
+        .accessibilityValue(Text(accessibilityProgress(count: count)))
     }
 
     // MARK: - Metrics
 
     static let fontSize: CGFloat = 44
     static let activePadding: CGFloat = 7
-    static let glideDuration: Double = 0.12
     static let popDuration: Double = 0.14
+
+    /// Cubic ease-out over 0.12s, the curve the Rust port uses.
+    private static let glide = Animation.timingCurve(0.33, 1, 0.68, 1, duration: 0.12)
 
     private static let nsFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
 
@@ -59,58 +103,9 @@ struct LessonTextView: View {
     /// character shares it).
     static let cellWidth: CGFloat = ceil(("M" as NSString).size(withAttributes: [.font: nsFont]).width)
 
-    private static let lineHeight: CGFloat = ceil(nsFont.ascender - nsFont.descender + nsFont.leading)
+    // MARK: - Private
 
-    // MARK: - Drawing
-
-    private func draw(in context: inout GraphicsContext, size: CGSize, now: Date) {
-        let chars = glide.characters(for: text)
-        let count = chars.count
-        guard count > 0 else { return }
-        let cell = Self.cellWidth
-        let active = min(max(activeIndex, 0), count)
-        let hasActive = active < count
-        let activeWidth = hasActive ? cell + Self.activePadding * 2 : 0
-        // Lesson-absolute layout: char i starts at i * cell; everything after
-        // the active cell is pushed right by its padding.
-        let anchor = CGFloat(active) * cell + activeWidth / 2
-        let target = anchor - size.width / 2
-        let shift = glide.shift(index: active, target: target, now: now, animated: !reduceMotion)
-        let pop = reduceMotion ? 1 : glide.popScale(now: now)
-        let midY = size.height / 2
-
-        // Draw only the glyphs that intersect the viewport.
-        let first = max(0, Int(floor((shift - activeWidth) / cell)) - 1)
-        let last = min(count - 1, Int(ceil((shift + size.width) / cell)) + 1)
-        guard first <= last else { return }
-
-        for i in first...last where i != active {
-            let left = CGFloat(i) * cell + (i > active ? activeWidth - cell : 0)
-            let center = CGPoint(x: left + cell / 2 - shift, y: midY)
-            context.draw(glyph(chars[i], color: color(for: i)), at: center, anchor: .center)
-        }
-
-        if hasActive {
-            let center = CGPoint(x: CGFloat(active) * cell + activeWidth / 2 - shift, y: midY)
-            let boxSize = CGSize(width: activeWidth * pop, height: (Self.lineHeight + 8) * pop)
-            let box = CGRect(
-                x: center.x - boxSize.width / 2, y: center.y - boxSize.height / 2,
-                width: boxSize.width, height: boxSize.height
-            )
-            let shape = RoundedRectangle(cornerRadius: 10).path(in: box)
-            context.fill(shape, with: .color(Theme.panel2(scheme)))
-            context.stroke(
-                RoundedRectangle(cornerRadius: 10).path(in: box.insetBy(dx: 0.75, dy: 0.75)),
-                with: .color(Theme.brand(scheme)), lineWidth: 1.5
-            )
-            context.draw(
-                glyph(chars[active], color: Theme.pending(scheme), scale: pop),
-                at: center, anchor: .center
-            )
-        }
-    }
-
-    private func glyph(_ char: Character, color: Color, scale: CGFloat = 1) -> Text {
+    private func glyph(_ char: Character, color: Color) -> Text {
         let displayed: String
         switch char {
         case "\n": displayed = " "
@@ -118,7 +113,7 @@ struct LessonTextView: View {
         default: displayed = String(char)
         }
         return Text(displayed)
-            .font(.system(size: Self.fontSize * scale, weight: .medium, design: .monospaced))
+            .font(.system(size: Self.fontSize, weight: .medium, design: .monospaced))
             .foregroundColor(color)
     }
 
@@ -142,9 +137,9 @@ struct LessonTextView: View {
 // MARK: - View Identity
 
 extension LessonTextView: Equatable {
-    // Manual implementation: the @Environment/@State members must not
-    // participate. Lets SwiftUI skip this subtree on timer ticks that only
-    // change the toolbar metrics, via `.equatable()` at the call site.
+    // Manual implementation: the @Environment members must not participate.
+    // Lets SwiftUI skip this subtree on timer ticks that only change the
+    // toolbar metrics, via `.equatable()` at the call site.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.text == rhs.text
             && lhs.activeIndex == rhs.activeIndex
@@ -152,50 +147,26 @@ extension LessonTextView: Equatable {
     }
 }
 
-// MARK: - Glide State
+// MARK: - Private
 
-/// Frame-driven glide, the same model as the Rust `begin_text_anim` /
-/// `pop_scale` pair: on every index switch the current on-screen shift is
-/// frozen as the origin and eased toward the new target by wall time, so
-/// rapid keystrokes retarget smoothly instead of stacking animations.
-/// Mutated from the draw pass only; not observed by SwiftUI.
-final class GlideModel {
-    private var text: String?
-    private var chars: [Character] = []
-    private var index: Int?
-    private var from: CGFloat = 0
-    private var target: CGFloat = 0
-    private var start = Date.distantPast
-    private var lastShift: CGFloat = 0
+/// Highlighted current character: panel fill, brand outline.
+private struct ActiveCell: View {
+    @Environment(\.colorScheme) private var scheme
+    var glyph: Text
+    var width: CGFloat
 
-    func characters(for text: String) -> [Character] {
-        if text != self.text {
-            self.text = text
-            chars = Array(text)
-            index = nil // new lesson: jump, don't glide
-        }
-        return chars
-    }
-
-    func shift(index newIndex: Int, target newTarget: CGFloat, now: Date, animated: Bool) -> CGFloat {
-        if index == nil || !animated {
-            index = newIndex
-            from = newTarget
-            start = .distantPast
-        } else if newIndex != index {
-            index = newIndex
-            from = lastShift
-            start = now
-        }
-        target = newTarget // tracks viewport resizes too
-        let p = min(max(now.timeIntervalSince(start) / LessonTextView.glideDuration, 0), 1)
-        let eased = 1 - pow(1 - p, 3)
-        lastShift = from + (target - from) * CGFloat(eased)
-        return lastShift
-    }
-
-    func popScale(now: Date) -> CGFloat {
-        let q = min(max(now.timeIntervalSince(start) / LessonTextView.popDuration, 0), 1)
-        return 1 + 0.18 * CGFloat(pow(1 - q, 2))
+    var body: some View {
+        glyph
+            .fixedSize()
+            .frame(width: width)
+            .padding(.vertical, 4)
+            .background {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Theme.panel2(scheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Theme.brand(scheme), lineWidth: 1.5)
+                    )
+            }
     }
 }
