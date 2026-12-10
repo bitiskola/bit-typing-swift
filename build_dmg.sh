@@ -20,7 +20,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 APP_NAME="BIT Typing"
-APP_VERSION="${1:-2.1.0}"
+APP_VERSION="${1:-2.1.1}"
 SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:--}"
 OUTPUT_DIR="$PROJECT_DIR/outputs"
 
@@ -88,12 +88,17 @@ if [[ ! -f "$FIX_DIR/vfs.yaml" ]]; then
 EOF
 fi
 
-export SWIFTPM_CUSTOM_LIBS_DIR="$FIX_DIR"
+# Only apply the workaround when the CommandLineTools manifest API was
+# found and copied: with full Xcode selected the copy is empty, and pointing
+# SwiftPM at it breaks manifest compilation ("no such module").
 EXTRA_SWIFTC_FLAGS=()
 EXTRA_SWIFTC_RAW_FLAGS=()
-if [[ -f "$FIX_DIR/vfs.yaml" ]]; then
-    EXTRA_SWIFTC_FLAGS=("-Xswiftc" "-vfsoverlay" "-Xswiftc" "$FIX_DIR/vfs.yaml")
-    EXTRA_SWIFTC_RAW_FLAGS=("-vfsoverlay" "$FIX_DIR/vfs.yaml")
+if [[ -n "$(ls -A "$FIX_DIR/ManifestAPI" 2>/dev/null)" ]]; then
+    export SWIFTPM_CUSTOM_LIBS_DIR="$FIX_DIR"
+    if [[ -f "$FIX_DIR/vfs.yaml" ]]; then
+        EXTRA_SWIFTC_FLAGS=("-Xswiftc" "-vfsoverlay" "-Xswiftc" "$FIX_DIR/vfs.yaml")
+        EXTRA_SWIFTC_RAW_FLAGS=("-vfsoverlay" "$FIX_DIR/vfs.yaml")
+    fi
 fi
 
 export BIT_TYPING_VERSION="$APP_VERSION"
@@ -112,7 +117,7 @@ if [[ -n "${MACOS_TARGET_ARCH:-}" ]]; then
     esac
 fi
 
-swift build -c release "${EXTRA_SWIFTC_FLAGS[@]}"
+swift build -c release ${EXTRA_SWIFTC_FLAGS[@]+"${EXTRA_SWIFTC_FLAGS[@]}"}
 
 echo "Packaging $APP_NAME.app..."
 ./package-app.sh
@@ -232,7 +237,7 @@ guard let png = rep.representation(using: .png, properties: [:]) else {
 try! png.write(to: URL(fileURLWithPath: output))
 SWIFT
 
-    swiftc "${EXTRA_SWIFTC_RAW_FLAGS[@]}" "$BACKGROUND_SWIFT" -o "$DMG_TEMP_ROOT/make-background" \
+    swiftc ${EXTRA_SWIFTC_RAW_FLAGS[@]+"${EXTRA_SWIFTC_RAW_FLAGS[@]}"} "$BACKGROUND_SWIFT" -o "$DMG_TEMP_ROOT/make-background" \
         -framework AppKit
     "$DMG_TEMP_ROOT/make-background" "$python_background"
 else
